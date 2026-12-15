@@ -3,12 +3,8 @@ name: Mongo backup restore
 on:
   workflow_dispatch:
     inputs:
-      backup_run_id:
-        description: "GitHub Run ID of the backup workflow to restore from"
-        required: true
-        type: string
-      artifact_name:
-        description: "Name of the backup artifact to restore from"
+      backup_key:
+        description: 'R2 object key to restore, e.g. "mongo/mongo_backup_20261215_101500.tar.gz.age", or "latest" for the newest backup'
         required: true
         type: string
       confirmation_password:
@@ -18,7 +14,17 @@ on:
 
 jobs:
   restore:
-    runs-on: ubuntu-latest
+    # Pinned so a new ubuntu-latest image cannot break the MongoDB apt setup again.
+    runs-on: ubuntu-24.04
+
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
 
     steps:
       - name: Validate Input Password
@@ -31,24 +37,49 @@ jobs:
         shell: bash
 
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Install Dependencies
         run: |
           # Install MongoDB tools for mongorestore
-          wget -qO - https://www.mongodb.org/static/pgp/server-7.0.asc | sudo apt-key add -
-          echo "deb [ arch=amd64,arm64 ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-7.0.list
+          curl -fsSL https://pgp.mongodb.com/server-8.0.asc | sudo gpg --dearmor -o /usr/share/keyrings/mongodb-server-8.0.gpg
+          echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/8.0 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-8.0.list
           sudo apt-get update
           sudo apt-get install -y mongodb-database-tools mongodb-mongosh age
         shell: bash
 
-      - name: Download Backup Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ github.event.inputs.artifact_name }}
-          run-id: ${{ github.event.inputs.backup_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: ./restore
+      - name: Download Backup from R2
+        env:
+          BACKUP_KEY: ${{ github.event.inputs.backup_key }}
+        run: |
+          if [ "$BACKUP_KEY" = "latest" ]; then
+            # Names carry a UTC timestamp, so the last name in sort order is the newest.
+            LATEST_NAME=$(aws s3 ls "s3://${R2_BUCKET}/mongo/mongo_backup_" \
+              --endpoint-url "$R2_ENDPOINT" \
+              | awk '{print $4}' | sort | tail -1)
+            if [ -z "$LATEST_NAME" ]; then
+              echo "❌ No backups found in R2 under mongo/"
+              exit 1
+            fi
+            BACKUP_KEY="mongo/${LATEST_NAME}"
+            echo "📌 Latest backup: $BACKUP_KEY"
+          fi
+
+          case "$BACKUP_KEY" in
+            mongo/mongo_backup_*.tar.gz.age) ;;
+            *)
+              echo "❌ Unexpected backup key: $BACKUP_KEY"
+              exit 1
+              ;;
+          esac
+
+          mkdir -p restore
+          echo "☁️ Downloading s3://${R2_BUCKET}/${BACKUP_KEY}"
+          aws s3 cp "s3://${R2_BUCKET}/${BACKUP_KEY}" "restore/$(basename "$BACKUP_KEY")" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --no-progress
+          echo "✅ Backup downloaded"
+        shell: bash
 
       - name: Decrypt and Extract Backup
         run: |
@@ -59,10 +90,10 @@ jobs:
 
           if [ -n "$ENCRYPTED_FILE" ]; then
             echo "Found encrypted backup file: $ENCRYPTED_FILE"
-            
+
             # Make script executable
             chmod +x ../.github/scripts/decrypt-backup.sh
-            
+
             # Decrypt the backup
             DECRYPTED_FILE="${ENCRYPTED_FILE%.age}"
             echo "🔓 Decrypting backup..."
@@ -70,10 +101,10 @@ jobs:
               "$ENCRYPTED_FILE" \
               "$DECRYPTED_FILE" \
               "${{ secrets.AGE_SECRET_KEY }}"
-            
+
             BACKUP_FILE="$DECRYPTED_FILE"
           else
-            echo "❌ No backup file found in artifact"
+            echo "❌ No backup file found in restore directory"
             exit 1
           fi
 

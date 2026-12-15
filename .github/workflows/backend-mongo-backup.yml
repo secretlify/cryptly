@@ -2,22 +2,23 @@ name: Mongo backup
 
 on:
   schedule:
-    - cron: "*/15 * * * *" # Every 15 minutes
+    - cron: "0 */6 * * *" # Every 6 hours
   workflow_dispatch:
 
 jobs:
   backup:
-    runs-on: ubuntu-latest
+    # Pinned so a new ubuntu-latest image cannot break the MongoDB apt setup again.
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Install Dependencies
         run: |
           # Install MongoDB tools for mongodump
-          wget -qO - https://www.mongodb.org/static/pgp/server-7.0.asc | sudo apt-key add -
-          echo "deb [ arch=amd64,arm64 ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-7.0.list
+          curl -fsSL https://pgp.mongodb.com/server-8.0.asc | sudo gpg --dearmor -o /usr/share/keyrings/mongodb-server-8.0.gpg
+          echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/8.0 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-8.0.list
           sudo apt-get update
           sudo apt-get install -y mongodb-database-tools age
         shell: bash
@@ -28,7 +29,7 @@ jobs:
           mkdir -p backup
 
           # Get current timestamp for backup name
-          TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+          TIMESTAMP=$(date -u +"%Y%m%d_%H%M%S")
           BACKUP_NAME="mongo_backup_${TIMESTAMP}"
 
           echo "🔧 Starting MongoDB backup..."
@@ -50,14 +51,13 @@ jobs:
           echo "🗜️ Compressing backup..."
           tar -czf "${BACKUP_NAME}.tar.gz" backup/
 
-          # Set output for artifact name
           echo "BACKUP_NAME=${BACKUP_NAME}" >> $GITHUB_ENV
           echo "✅ Backup compressed and ready for encryption"
         shell: bash
 
       - name: Encrypt Backup
         run: |
-          echo "🔐 Encrypting backup artifact..."
+          echo "🔐 Encrypting backup..."
 
           # Make script executable
           chmod +x .github/scripts/encrypt-backup.sh
@@ -68,15 +68,28 @@ jobs:
             "${BACKUP_NAME}.tar.gz.age" \
             "${{ secrets.AGE_PUBLIC_KEY }}"
 
-          # Remove unencrypted file for security
-          rm -f "${BACKUP_NAME}.tar.gz"
+          # Remove unencrypted dump and archive so only the age file is left
+          rm -rf backup "${BACKUP_NAME}.tar.gz"
 
           echo "✅ Backup encrypted and ready for upload"
         shell: bash
 
-      - name: Upload Backup Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.BACKUP_NAME }}
-          path: ${{ env.BACKUP_NAME }}.tar.gz.age
-          retention-days: 14
+      # Only the age-encrypted file leaves the runner. Retention is set by a
+      # lifecycle rule on the bucket, not here.
+      - name: Upload Backup to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          KEY="mongo/${BACKUP_NAME}.tar.gz.age"
+          echo "☁️ Uploading to R2: ${KEY}"
+          aws s3 cp "${BACKUP_NAME}.tar.gz.age" "s3://${R2_BUCKET}/${KEY}" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --no-progress
+          echo "✅ Backup uploaded to R2"
+        shell: bash
